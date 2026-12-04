@@ -28,7 +28,7 @@ async fn test_capability_negotiation() {
     let client_caps = McplCapabilities {
         version: "0.4".into(),
         push_events: Some(true),
-        channels: Some(true),
+        channels: Some(ChannelsCap::Bool(true)),
         rollback: Some(true),
         ..Default::default()
     };
@@ -72,15 +72,16 @@ async fn test_capability_negotiation() {
             let server_caps = McplCapabilities {
                 version: "0.4".into(),
                 push_events: Some(true),
-                channels: Some(true),
+                channels: Some(ChannelsCap::Bool(true)),
                 rollback: Some(true),
-                feature_sets: Some(vec![
+                feature_sets: Some(FeatureSetsCap::List(vec![
                     FeatureSetDeclaration {
                         name: "lobby".into(),
                         description: Some("Lobby operations".into()),
                         uses: vec!["connect".into(), "chat".into()],
                         rollback: false,
                         host_state: false,
+                        tag_ontology: None,
                     },
                     FeatureSetDeclaration {
                         name: "game".into(),
@@ -88,8 +89,9 @@ async fn test_capability_negotiation() {
                         uses: vec!["commands".into(), "observation".into()],
                         rollback: true,
                         host_state: false,
+                        tag_ontology: None,
                     },
-                ]),
+                ])),
                 ..Default::default()
             };
 
@@ -127,11 +129,12 @@ async fn test_capability_negotiation() {
     assert!(mcpl.has_channels());
     assert!(mcpl.has_rollback());
     let fs = mcpl.feature_sets.unwrap();
-    assert_eq!(fs.len(), 2);
-    assert_eq!(fs[0].name, "lobby");
-    assert!(!fs[0].rollback);
-    assert_eq!(fs[1].name, "game");
-    assert!(fs[1].rollback);
+    let fs_list = fs.as_list().expect("v0.4 featureSets list");
+    assert_eq!(fs_list.len(), 2);
+    assert_eq!(fs_list[0].name, "lobby");
+    assert!(!fs_list[0].rollback);
+    assert_eq!(fs_list[1].name, "game");
+    assert!(fs_list[1].rollback);
 }
 
 #[tokio::test]
@@ -143,6 +146,8 @@ async fn test_notification_roundtrip() {
         enabled: Some(vec!["lobby".into(), "game".into()]),
         disabled: None,
         scopes: None,
+        effective_capabilities: None,
+        denied_capabilities: None,
     };
 
     client
@@ -176,6 +181,7 @@ async fn test_push_event_request() {
         event_id: "evt_001".into(),
         timestamp: "2026-02-12T00:00:00Z".into(),
         origin: None,
+        tags: Some(vec![mcpl_core::tags::chat_tags::MENTION.into()]),
         payload: PushEventPayload {
             content: vec![ContentBlock::text("User joined lobby")],
         },
@@ -233,6 +239,8 @@ async fn test_channel_lifecycle() {
             direction: ChannelDirection::Bidirectional,
             address: None,
             metadata: None,
+            initially_open: None,
+            capabilities: None,
         }],
     };
 
@@ -269,9 +277,11 @@ async fn test_channel_lifecycle() {
 
     // Client opens a channel
     let open_params = ChannelsOpenParams {
+        channel_id: None,
         channel_type: "game_instance".into(),
         address: serde_json::json!({"map": "DeltaSiegeDry", "mod": "Zero-K v1.12"}),
         metadata: None,
+        history: None,
     };
 
     let client_handle = tokio::spawn(async move {
@@ -299,7 +309,11 @@ async fn test_channel_lifecycle() {
                     direction: ChannelDirection::Bidirectional,
                     address: Some(serde_json::json!({"map": "DeltaSiegeDry"})),
                     metadata: None,
+                    initially_open: None,
+                    capabilities: None,
                 },
+                history: None,
+                history_truncated: None,
             };
 
             server
@@ -461,6 +475,7 @@ async fn test_incoming_messages_buffered_during_send_request() {
         event_id: "tick_42".into(),
         timestamp: "2026-02-12T00:00:00Z".into(),
         origin: None,
+        tags: None,
         payload: PushEventPayload {
             content: vec![ContentBlock::text("Game tick 42")],
         },
@@ -496,4 +511,134 @@ async fn test_incoming_messages_buffered_during_send_request() {
         }
         _ => panic!("Expected buffered notification, got request"),
     }
+}
+
+#[tokio::test]
+async fn test_v05_methods_state_branches_tags_and_refusal_over_duplex() {
+    let (c_read, s_write) = tokio::io::duplex(8192);
+    let (s_read, c_write) = tokio::io::duplex(8192);
+    let mut client = McplConnection::from_parts(Box::new(c_read), Box::new(c_write));
+    let mut server = McplConnection::from_parts(Box::new(s_read), Box::new(s_write));
+
+    // state/update + state/get roundtrip
+    let update = StateUpdateParams {
+        feature_set: "demo.state".into(),
+        checkpoint: "chk-2".into(),
+        parent: Some("chk-1".into()),
+        data: Some(serde_json::json!({"count": 2})),
+        patch: None,
+    };
+    let client_task = tokio::spawn(async move {
+        let res = client
+            .send_request(method::STATE_UPDATE, Some(serde_json::to_value(&update).unwrap()))
+            .await
+            .unwrap();
+        let parsed: StateUpdateResult = serde_json::from_value(res).unwrap();
+        assert!(parsed.accepted);
+
+        let get_res = client
+            .send_request(
+                method::STATE_GET,
+                Some(serde_json::to_value(&StateGetParams { feature_set: "demo.state".into() }).unwrap()),
+            )
+            .await
+            .unwrap();
+        let state: StateGetResult = serde_json::from_value(get_res).unwrap();
+        assert_eq!(state.checkpoint.as_deref(), Some("chk-2"));
+        assert_eq!(state.data["count"], 2);
+
+        let branches_res = client
+            .send_request(
+                method::BRANCHES_LIST,
+                Some(serde_json::to_value(&BranchesListParams { feature_set: "demo.state".into() }).unwrap()),
+            )
+            .await
+            .unwrap();
+        let branches: BranchesListResult = serde_json::from_value(branches_res).unwrap();
+        assert_eq!(branches.branches.len(), 1);
+        assert_eq!(branches.branches[0].name, "main");
+
+        // Verify structured refusal error code
+        let err = client
+            .send_request(method::CHANNELS_PUBLISH, Some(serde_json::json!({})))
+            .await
+            .unwrap_err();
+        match err {
+            ConnectionError::Rpc { code, message } => {
+                assert_eq!(code, ERR_CAPABILITY_DENIED);
+                assert!(message.contains("channels.publish"));
+            }
+            other => panic!("expected capability denied RPC error, got {other:?}"),
+        }
+    });
+
+    // Server handles the 4 requests
+    if let mcpl_core::connection::IncomingMessage::Request(req) = server.next_message().await.unwrap() {
+        assert_eq!(req.method, method::STATE_UPDATE);
+        server
+            .send_response(
+                req.id,
+                serde_json::to_value(&StateUpdateResult { accepted: true, reason: None }).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    if let mcpl_core::connection::IncomingMessage::Request(req) = server.next_message().await.unwrap() {
+        assert_eq!(req.method, method::STATE_GET);
+        server
+            .send_response(
+                req.id,
+                serde_json::to_value(&StateGetResult {
+                    checkpoint: Some("chk-2".into()),
+                    data: serde_json::json!({"count": 2}),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    if let mcpl_core::connection::IncomingMessage::Request(req) = server.next_message().await.unwrap() {
+        assert_eq!(req.method, method::BRANCHES_LIST);
+        server
+            .send_response(
+                req.id,
+                serde_json::to_value(&BranchesListResult {
+                    branches: vec![BranchInfo {
+                        name: "main".into(),
+                        head: 2,
+                        is_current: true,
+                        parent: None,
+                        branch_point: None,
+                    }],
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    if let mcpl_core::connection::IncomingMessage::Request(req) = server.next_message().await.unwrap() {
+        assert_eq!(req.method, method::CHANNELS_PUBLISH);
+        server
+            .send_error_with_data(
+                req.id,
+                ERR_CAPABILITY_DENIED,
+                "Capability denied: channels.publish",
+                Some(serde_json::to_value(&CapabilityDeniedData {
+                    capability: "channels.publish".into(),
+                    reason: Some("not in effectiveCapabilities".into()),
+                }).unwrap()),
+            )
+            .await
+            .unwrap();
+    }
+
+    client_task.await.unwrap();
+
+    // Verify tag implies expansion
+    let expanded = mcpl_core::tags::expand_tags(
+        &[mcpl_core::tags::chat_tags::MENTION.to_string()],
+        &mcpl_core::tags::chat_tag_implies(),
+    );
+    assert!(expanded.contains(&mcpl_core::tags::chat_tags::MENTION.to_string()));
+    assert!(expanded.contains(&mcpl_core::tags::chat_tags::ADDRESSED.to_string()));
 }
