@@ -1,0 +1,78 @@
+-- mcpl_session_bridge.hypercubical — 0-postulate De Morgan cubical theorems grounding
+-- MCPL v0.5 guarded session-protocol conformance, RFC-003 wire-frame digest verification,
+-- fail-closed capability curation ("absence is denial"), and standpoint non-interference
+-- in Hyperactive Labs' constructive libraries:
+--   * lib/session.hypercubical (GSess, GSession, GSProc, gs-advance, gsession-guard, sess-ok)
+--   * lib/distnet.hypercubical (WireFrame, wf-ship, wf-verify, wire-forged-rejected,
+--       wire-partition-transparent, curated-private-withheld, standpoint-noninterference,
+--       disjoint-cuts-commute)
+
+import "/Users/hyperfounderm5touch/hyperactivity/lib/distnet.hypercubical"
+import "/Users/hyperfounderm5touch/hyperactivity/lib/proc.hypercubical"
+import "/Users/hyperfounderm5touch/hyperactivity/lib/session.hypercubical"
+
+-- 1. Guarded MCPL Session World Lifting:
+--    Wrapping a host/server world in gsession-guard enforces protocol conformance at every step.
+mcpl-guarded-world : {S : Sig} {St : Type} → World S St → World S (GSession S × St)
+mcpl-guarded-world {S} {St} w = gsession-guard {S} {St} w
+
+-- 2. Total MCPL Session Advancement:
+--    For any command cm and response rs, a total guarded session advances cleanly to its continuation.
+mcpl-session-step-advance : {sig : Sig} → GSession sig → (cm : Cmd sig) → Resp sig cm → GSession sig
+mcpl-session-step-advance {sig} = λ p cm rs → gs-advance {sig} p cm rs
+
+-- 3. Fail-Closed Session Guard Refusal:
+--    Any command cm disallowed by the current MCPL session state (sess-ok = false) is refused
+--    without altering either the session continuation or the underlying state.
+mcpl-session-refuses-disallowed : {sig : Sig} {St : Type} → (world : World sig St) → (cm : Cmd sig) →
+  (state : GSession sig × St) → sess-ok {κ0} {sig} (fst state κ0) cm ≡ false →
+  gsession-guard {sig} {St} world cm state ≡ inr state
+mcpl-session-refuses-disallowed {sig} {St} = λ world cm state refused i →
+  case refused i of
+    true → (case world cm (snd state) of
+              inl ok → inl (fst ok , (gs-advance {sig} (fst state) cm (fst ok) , snd ok))
+              inr s2 → inr (fst state , s2))
+    false → inr state
+
+-- 4. Wire-Frame Tamper / Digest Rejection (RFC-003 §3.1):
+--    A forged or mismatched payload failing digest verification (chk k v ≡ false) is
+--    unconditionally stripped to absent (inl unit) at the port boundary.
+mcpl-wire-forged-rejected : {K V : Type} → (chk : K → V → Bool) → (k : K) → (arg : WireId) →
+  (v : V) → chk k v ≡ false →
+  wf-verify chk (wf-ref k arg (inr v)) ≡ wf-ref k arg (inl unit)
+mcpl-wire-forged-rejected chk k arg v bad = wire-forged-rejected chk k arg v bad
+
+-- 5. Partition-Transparent Wire Verification:
+--    Verified cross-peer wire evaluation over a valid remote store equals local evaluation
+--    over the unified store ca-union.
+mcpl-wire-partition-transparent : {K V : Type} → (unpack : V → WireId → ICAgent K) →
+  (chk : K → V → Bool) → (loc rem : CAStore K V) → ValidCAStore chk rem →
+  (left right : ICAgent K) →
+  eval-cut-wire unpack chk loc (wf-verify chk (wf-ship rem left)) right
+  ≡ eval-cut-local unpack (ca-union loc rem) left right
+mcpl-wire-partition-transparent unpack chk loc rem vrem left right =
+  wire-partition-transparent unpack chk loc rem vrem left right
+
+-- 6. Absence Is Denial (MCPL SPEC §5.4 Capability Curation):
+--    Any capability or private object with allow k ≡ false is unconditionally withheld on the port.
+mcpl-capability-absence-is-denial : {K V : Type} → (allow : K → Bool) → (priv : CAStore K V) →
+  (k : K) → allow k ≡ false → curate-store allow priv k ≡ inl unit
+mcpl-capability-absence-is-denial allow priv k denied = curated-private-withheld allow priv k denied
+
+-- 7. Standpoint Non-Interference across MCPL Ports:
+--    For any multi-step protocol computation p, uncurated private state has zero observable
+--    influence on the peer's outcome.
+mcpl-standpoint-noninterference : {K V A : Type} → (loc priv1 priv2 : CAStore K V) →
+  (allow : K → Bool) → (chk : K → V → Bool) →
+  ((k : K) → allow k ≡ true → priv1 k ≡ priv2 k) →
+  (p : Step (StoreSig K V) A) →
+  eval-peer loc (curate-store allow priv1) chk p ≡ eval-peer loc (curate-store allow priv2) chk p
+mcpl-standpoint-noninterference loc priv1 priv2 allow chk agree p =
+  standpoint-noninterference loc priv1 priv2 allow chk agree p
+
+-- 8. Concurrent Disjoint Peer Reduction Commutativity:
+--    Independent peer steps commute strictly without global locks or wire-order assumptions
+--    (grounding out-of-order response buffering in McplConnection).
+mcpl-disjoint-peer-commute : {K V : Type} → (s : TwoPeerNet K V) →
+  step-local-a (step-local-b s) ≡ step-local-b (step-local-a s)
+mcpl-disjoint-peer-commute s = disjoint-cuts-commute s

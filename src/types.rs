@@ -111,13 +111,31 @@ impl From<&str> for JsonRpcId {
     }
 }
 
-// MCPL error codes
+// Standard JSON-RPC 2.0 error codes
+pub const ERR_INVALID_REQUEST: i32 = -32600;
+pub const ERR_METHOD_NOT_FOUND: i32 = -32601;
+pub const ERR_INVALID_PARAMS: i32 = -32602;
+pub const ERR_INTERNAL: i32 = -32603;
+
+// MCPL error codes (SPEC §6.6 / §14.6)
+/// Request timed out locally before receiving a response.
+pub const ERR_TIMEOUT: i32 = -32000;
 pub const ERR_FEATURE_SET_NOT_ENABLED: i32 = -32001;
+/// Method requires a capability not in the effective grant; `data: { capability }` (SPEC §14.6).
+pub const ERR_CAPABILITY_DENIED: i32 = -32002;
 pub const ERR_UNKNOWN_FEATURE_SET: i32 = -32003;
 pub const ERR_CHECKPOINT_NOT_FOUND: i32 = -32005;
 pub const ERR_CHANNEL_NOT_PERMITTED: i32 = -32017;
 pub const ERR_UNKNOWN_CHANNEL: i32 = -32023;
 pub const ERR_CHANNEL_OPEN_FAILED: i32 = -32024;
+
+/// Structured refusal payload for `ERR_CAPABILITY_DENIED` (`data` field, SPEC §14.6).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapabilityDeniedData {
+    pub capability: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
 
 /// Content block types (Appendix B.1 of MCPL spec).
 #[derive(Debug, Clone, Serialize, Deserialize)]
